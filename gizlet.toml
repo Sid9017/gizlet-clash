@@ -1,0 +1,27 @@
+id = "io.github.sid9017.gizlet-clash"
+name = "Clash"
+version = "0.1.0"
+kind = "service"
+subcategories = ["network"]
+runtime = 1
+license = "GPL-3.0-only"
+color = "#BD92FF"
+icon = "store/icon.png"
+description = "Run a Clash proxy on your handheld. Set up a server with the D-pad or import a YAML file over SSH. The proxy keeps running when you close settings."
+
+[names]
+zh-CN = "Clash"
+
+[descriptions]
+zh-CN = "在掌机上使用 Clash 代理。用手柄配置单个节点，或通过 SSH 导入已有的 YAML 文件。退出设置后，代理继续运行。"
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/clash-service"
+settings = "bin/clash-settings"
+capabilities = ["CAP_NET_ADMIN"]

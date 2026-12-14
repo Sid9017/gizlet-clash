@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Rust requests GCC's unwinder. Zig supplies LLVM libunwind and its own LLD.
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -lgcc_s) args+=(-lunwind) ;;
+        -Wl,--fix-cortex-a53-843419|-Wl,-O1|--target=*|-fuse-ld=lld) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -target aarch64-linux-gnu.2.36 "${args[@]}"

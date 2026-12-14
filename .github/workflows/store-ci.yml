@@ -1,0 +1,100 @@
+name: Gizlet CI and Store Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: store-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check:
+    name: Validate project and Store listing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: gizlet/skill
+          ref: 80a952f653df8349f39c9d5e82708fe6daf32ca2
+          path: gizlet-skill
+          persist-credentials: false
+      # Validate the plain repository version before CI adds its development suffix.
+      - run: python3 -I gizlet-skill/skills/gizlet-dev/scripts/check-project.py .
+
+  package:
+    name: Test and package (Gizlet OS)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: gizlet/.github/.github/actions/version@latest
+        id: version
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - run: ./scripts/dev.sh test
+      - run: ./scripts/dev.sh package
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Prepare corresponding source and notices
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: ./scripts/source.sh "$TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: corresponding-source
+          path: |
+            dist/*-source.tar.gz
+            dist/*-NOTICE.md
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [check, package]
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main'))
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-channels.yml@latest
+
+  source:
+    name: Attach corresponding source to the same release
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: corresponding-source
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" "dist/gizlet-clash-$TAG-source.tar.gz" "dist/gizlet-clash-$TAG-NOTICE.md" --clobber

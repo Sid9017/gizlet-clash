@@ -1,0 +1,7 @@
+/target/
+/dist/
+/.cache/
+/state/
+/config.yaml
+.DS_Store
+__pycache__/
