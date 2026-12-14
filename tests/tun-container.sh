@@ -13,7 +13,8 @@ docker run --pull=never --platform=linux/arm64 --rm --network=none --read-only -
     --security-opt=no-new-privileges --cap-drop=ALL --cap-add=NET_ADMIN \
     --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP --cap-add=CHOWN \
     --cap-add=DAC_OVERRIDE --cap-add=KILL --cap-add=SYS_CHROOT --cap-add=NET_BIND_SERVICE \
-    --device=/dev/net/tun --tmpfs=/work:rw,noexec,nosuid,size=64m --tmpfs=/run:rw,noexec,nosuid,size=4m \
+    --device=/dev/net/tun --dns=127.0.0.53 --sysctl net.ipv4.conf.default.route_localnet=1 \
+    --tmpfs=/work:rw,noexec,nosuid,size=64m --tmpfs=/run:rw,noexec,nosuid,size=4m \
     --mount "type=bind,src=$service,dst=/opt/bin/clash-service,readonly" \
     --mount "type=bind,src=$core,dst=/opt/bin/mihomo,readonly" \
     --mount "type=bind,src=$PWD/tests/tun.py,dst=/opt/tun.py,readonly" \

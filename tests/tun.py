@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import select
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -88,12 +89,21 @@ def serve_proxy():
             conn.sendall(b'\x05\x00')
             header = read(conn, 4)
             assert header[:3] == b'\x05\x01\x00', header
-            family, length = {1: (socket.AF_INET, 4), 4: (socket.AF_INET6, 16)}[header[3]]
-            address = socket.inet_ntop(family, read(conn, length))
+            if header[3] == 3:
+                address = read(conn, read(conn, 1)[0]).decode('ascii')
+            else:
+                family, length = {1: (socket.AF_INET, 4), 4: (socket.AF_INET6, 16)}[header[3]]
+                address = socket.inet_ntop(family, read(conn, length))
             port = int.from_bytes(read(conn, 2), 'big')
             requests.append((address, port))
             conn.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50')
-            assert read(conn, 5) == b'probe'
+            if port == 443:
+                # Read the generated TLS ClientHello record, without a remote TLS endpoint.
+                header = read(conn, 5)
+                assert header[0] == 22
+                assert b'page.example' in read(conn, int.from_bytes(header[3:], 'big'))
+            else:
+                assert read(conn, 5) == b'probe'
             conn.sendall(b'via-mihomo')
 
     def server():
@@ -112,14 +122,81 @@ def tcp_probe(address, requests):
     assert (address, 8080) in requests
 
 
-def dns_probe():
-    # Fake-IP queries are answered inside the core without an Internet resolver.
+def https_hostname_probe(requests):
+    # Simulate a browser using a LAN resolver: no DNS request went through
+    # Mihomo. The proxy should see the requested hostname, not the stale IP.
+    outgoing = ssl.MemoryBIO()
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_bio(
+        ssl.MemoryBIO(), outgoing, server_hostname='page.example')
+    try:
+        client.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    with socket.create_connection((V4, 443), timeout=5) as conn:
+        conn.sendall(outgoing.read())
+        assert read(conn, 10) == b'via-mihomo'
+    assert requests[-1] == ('page.example', 443), requests[-1]
+
+
+STUB = '127.0.0.53'
+GATEWAY = '172.17.0.1'
+ORIGINAL = '192.0.2.77'
+
+
+def system_dns():
+    # Emulate the system stub and its secondary proxy socket, including the
+    # Wi-Fi answer that should only be visible outside the takeover.
+    def answer(packet):
+        question = packet[12:packet.index(b'\x00', 12) + 5]
+        return (packet[:2] + bytes.fromhex('81800001000100000000') + question +
+                bytes.fromhex('c00c00010001000000000004') + socket.inet_aton(ORIGINAL))
+
+    def serve(sock, tcp):
+        while True:
+            if tcp:
+                conn, _ = sock.accept()
+                with conn:
+                    packet = read(conn, int.from_bytes(read(conn, 2), 'big'))
+                    response = answer(packet)
+                    conn.sendall(len(response).to_bytes(2, 'big') + response)
+            else:
+                packet, peer = sock.recvfrom(4096)
+                sock.sendto(answer(packet), peer)
+
+    for addr in (STUB, '127.0.0.54'):
+        for tcp in (False, True):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
+            sock.bind((addr, 53))
+            if tcp:
+                sock.listen()
+            threading.Thread(target=serve, args=(sock, tcp), daemon=True).start()
+
+
+def dns_probe(addr, fake=True):
     packet = bytes.fromhex('cafe01000001000000000000') + b'\x05probe\x07example\x00\x00\x01\x00\x01'
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(4)
-        s.sendto(packet, (V4, 53))
-        response, peer = s.recvfrom(2048)
-        assert peer == (V4, 53) and response[:2] == b'\xca\xfe' and response[-4:-2] == bytes([198, 18]), response.hex()
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET6 if ':' in addr else socket.AF_INET, kind) as sock:
+            sock.settimeout(4)
+            sock.connect((addr, 53))
+            if kind == socket.SOCK_STREAM:
+                sock.sendall(len(packet).to_bytes(2, 'big') + packet)
+                response = read(sock, int.from_bytes(read(sock, 2), 'big'))
+            else:
+                sock.send(packet)
+                response = sock.recv(2048)
+            assert response[:2] == packet[:2] and response[6:8] == b'\x00\x01', (addr, kind)
+            if fake:
+                assert response[-4:-2] == bytes([198, 18]), (addr, kind)
+            else:
+                assert response[-4:] == socket.inet_aton(ORIGINAL), (addr, kind)
+
+
+def app_lookup(name, fake):
+    output = run('setpriv', '--reuid=20002', '--regid=20002', '--clear-groups',
+                 'getent', 'ahostsv4', name)
+    address = output.split()[0]
+    assert address.startswith('198.18.') if fake else address == ORIGINAL, (address, name)
+    return address
 
 
 def profile():
@@ -196,12 +273,19 @@ def child_pid(proc, name):
 
 
 def healthy_local():
+    # A SIGKILL may arrive between the supervisor's child check and its
+    # first status RPC. Wait for it to withdraw both links before asking.
+    if any(Path('/sys/class/net', name).exists() for name in [DEV, 'gzldns0']):
+        return False
     status = rpc('Status')
     return status['running'] and not status['tun'] and status['fault'] == 'Network'
 
 
 def check_cleanup(before):
     wait_for(lambda: not Path('/sys/class/net',DEV).exists() and snapshot()==before)
+    assert not Path('/sys/class/net/gzldns0').exists()
+    app_lookup('probe.example', False)
+    dns_probe(STUB, False)
 
 
 def main():
@@ -217,6 +301,10 @@ def main():
     ip('-6','addr','add','2001:db8:abcd::2/64','dev','eth0','nodad')
     ip('-6','route','add','default','via','2001:db8:abcd::1')
     original_dns = Path('/etc/resolv.conf').read_bytes()
+    assert b'nameserver 127.0.0.53' in original_dns
+    system_dns()
+    app_lookup('probe.example', False)
+    dns_probe(STUB, False)
     sshd,ssh = start_ssh()
     profile()
     requests = serve_proxy()
@@ -232,14 +320,37 @@ def main():
         tcp_probe(dst, requests)
     for dest in ['192.0.2.4','10.0.0.7','192.168.4.3','2001:db8:abcd::7','fd05::1']:
         assert route(dest, 0) == 'eth0', dest
-    dns_probe()
+    https_hostname_probe(requests)
+    print('PASS HTTPS via TUN after a LAN DNS answer: upstream received the TLS hostname')
+    for addr in [STUB, GATEWAY, '192.0.2.1', V4, 'fd00::53', V6]:
+        dns_probe(addr)
+    for proto in ['6', '17']:
+        args = ('ipproto', proto, 'dport', '53')
+        assert route(GATEWAY, 20002, *args) == DEV
+        assert route(GATEWAY, UID, *args) == 'eth0'
+        assert route('127.0.0.1', 20002, *args) == 'lo'
+    addr = app_lookup('probe.example', True)
+    with socket.create_connection((addr, 8080), timeout=4) as conn:
+        conn.sendall(b'probe')
+        assert read(conn, 10) == b'via-mihomo'
+    assert requests[-1] == ('probe.example', 8080)
+    app_lookup('printer.lan', False)
+    print('PASS system stub, client lookup to proxied hostname, LAN exception and dual-stack TCP/UDP DNS')
     check_ssh(ssh)
     core_pid = child_pid(proc, 'mihomo')
     assert 'CapEff:\t0000000000000000' in Path(f'/proc/{core_pid}/status').read_text()
     print('PASS dual-stack TCP via synthetic SOCKS, UDP DNS, LAN, SSH and service UID exclusions')
     assert not rpc({'Tun':False})['tun']
-    assert snapshot() == base, snapshot()
-    print('PASS toggle off restores both route tables and all policy rules')
+    check_cleanup(base)
+    print('PASS toggle off restores DNS, both route tables and all policy rules')
+    ip('link', 'add', 'gzldns0', 'type', 'dummy')
+    collision = snapshot()
+    assert rpc({'Tun': True}, expect_error=True) == 'Network'
+    assert snapshot() == collision and rpc('Status')['running']
+    app_lookup('probe.example', False)
+    ip('link', 'del', 'gzldns0')
+    check_cleanup(base)
+    print('PASS occupied DNS interface cancels startup without modifying the resolver')
     check_ssh(ssh)
     # An unrelated policy must not be overwritten or deleted on error.
     ip('rule','add','pref','31006','to','10.24.0.0/16','lookup','main')
@@ -282,6 +393,8 @@ def main():
     ip('route','replace','default','via','192.168.52.1')
     assert route(V4,UID)=='wlan1' and route(V4,0)==DEV
     assert route('192.168.52.10',0)=='wlan1'
+    dns_probe('192.168.52.1')
+    app_lookup('handover.example', True)
     tcp_probe(V4, requests)
     check_ssh(ssh)
     ip('route','del','default')
@@ -313,6 +426,29 @@ def main():
     assert proc.wait(timeout=10)==0
     check_cleanup(base)
     print('PASS ipv6:false preserves IPv6 policy, routes IPv4, and cleans up on Stop')
+    # Manual profiles get DNS only at runtime. A user opt-out keeps the stub
+    # and direct nameservers reachable even for public addresses.
+    for enabled in [True, False]:
+        block = b'' if enabled else b'dns: {enable: false}\n'
+        profile_data = data[:data.index(b'dns:')] + block + data[data.index(b'proxies:'):]
+        (version / 'runtime.yaml').write_bytes(profile_data)
+        meta['runtime_digest'] = hashlib.sha256(profile_data).hexdigest()
+        (version / 'metadata.json').write_text(json.dumps(meta))
+        proc = launch()
+        assert rpc({'Tun': True})['tun']
+        app_lookup('manual.example', enabled)
+        dns_probe(STUB, enabled)
+        for addr in (V4, GATEWAY):
+            for proto in ('6', '17'):
+                assert route(addr, 20002, 'ipproto', proto, 'dport', '53') == (DEV if enabled else 'eth0')
+        if enabled:
+            ip('link', 'set', 'gzldns0', 'down')
+            wait_for(healthy_local)
+        assert not rpc('Stop')['running']
+        assert proc.wait(timeout=10)==0
+        check_cleanup(base)
+        assert (version / 'runtime.yaml').read_bytes() == profile_data
+    print('PASS automatic DNS, stub link failure, explicit opt-out and unchanged profile')
     ssh.stdin.close()
     assert ssh.wait(timeout=5)==0
     sshd.terminate()

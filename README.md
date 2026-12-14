@@ -32,7 +32,11 @@ scp config.yaml root@192.0.2.36:/run/gizlet/profile/services/io.github.sid9017.g
 
 - 在 Linux 上需要可读写的 `/dev/net/tun`、`iproute2` 和服务的 `CAP_NET_ADMIN`。监督进程打开非持久接口 `gzlclash0`，Mihomo 只继承该接口的文件描述符。
 - 通过独立路由表 `20361` 和优先级 `31000` 起的策略规则接管普通应用的公网流量。保留回环、局域网、已有更具体的路由、TCP 22 端口和服务自身流量的直连路径。配置为 `ipv6: false` 时仅接管 IPv4，IPv6 继续走系统原路由。
-- DNS 已启用时，进入 TUN 的 53 端口请求交给 Mihomo 解析。系统 DNS 配置和局域网解析路径保持原样。
+- 开启整机代理时，Clash 自动处理应用通过系统 DNS 地址 `127.0.0.53` 发出的查询，以及普通 TCP/UDP 53 查询（包括直发私网网关的查询）。手动配置和没有 DNS 段的配置默认使用 Fake-IP。已有的上游、模式及自定义过滤策略继续生效。若要保留系统解析，在 YAML 的 `dns` 下设置 `enable: false`。
+- Gizlet OS 的 systemd-resolved 会把上游查询绑定到 Wi-Fi。Clash 使用临时接口 `gzldns0` 给系统解析器地址添加一条 `/32` 路由，只在该接口开启 `route_localnet`，在本机回环地址与 Mihomo 的临时 DNS 端口之间转发。关闭或退出时接口与路由一同释放，无需修改 Wi-Fi、`/etc/resolv.conf` 或上传件。内核要用系统上游时改用 resolved 的 `127.0.0.54`，避免查询循环。没有自定义过滤和分流策略时，`.lan`、`.local`、`.home.arpa` 使用系统上游，能否解析取决于该网络。应用的 DNS 缓存可能在切换后继续生效。
+- 接管范围不包括应用自带的加密 DNS、直接调用 resolved 的 D-Bus 接口、绑定物理网卡的请求或其他回环解析器。
+- 使用 Fake-IP 且配置未指定 `sniffer` 时，整机代理会尝试从 TCP 443 的 TLS 握手里读取可见的服务器名称（SNI），让节点按域名转发只有目标 IP 的 HTTPS 请求。此功能不解密网页内容，不覆盖已有域名映射。配置 `sniffer: {enable: false}` 可关闭。DNS 完全无响应、没有可见 SNI 或使用 QUIC 时，这项补救不一定有效。
+- 如果规则模式能访问而全局模式不能，请检查 `GLOBAL` 组的当前选择。选中 `DIRECT` 时，流量仍会直连。
 - 检测到接口或策略冲突时取消启用。内核异常退出、路由失效或所有上游消失时尝试恢复本机代理，并关闭此档案的 TUN 开关。此时其他应用可能直接联网。恢复网络后可再次开启。
 
 ### 配置与恢复

@@ -173,21 +173,17 @@ impl Core {
             return Err(Error::Unavailable);
         }
         #[cfg(target_os = "linux")]
-        let link = if tun {
+        let (link, bytes, ipv6, dns) = if tun {
             let cfg: serde_yaml::Value =
                 serde_yaml::from_slice(&bytes).map_err(|_| Error::Invalid)?;
             let ipv6 = cfg.get("ipv6").and_then(|v| v.as_bool()).unwrap_or(true);
+            let dns = crate::tun::Dns::plan(&cfg, &meta.ports)?;
             let device = crate::tun::Device::create(ipv6)?;
             device.inherit(&mut cmd);
-            Some(device)
+            let bytes = crate::tun::overlay(cfg, device.fd(), ipv6, dns)?;
+            (Some(device), bytes, ipv6, dns)
         } else {
-            None
-        };
-        #[cfg(target_os = "linux")]
-        let (bytes, ipv6) = if let Some(device) = &link {
-            crate::tun::overlay(&bytes, device.fd())?
-        } else {
-            (bytes, false)
+            (None, bytes, false, crate::tun::Dns::Off)
         };
         // Bind the exact checked bytes to this process. Never persist an fd or
         // alternate TUN configuration in a profile snapshot.
@@ -224,7 +220,7 @@ impl Core {
                     if cfg["tun"]["enable"] != true || cfg["tun"]["device"] != crate::tun::DEVICE {
                         return Err(Error::Network);
                     }
-                    core.routes = Some(crate::tun::Routes::install(ipv6)?);
+                    core.routes = Some(crate::tun::Routes::install(ipv6, dns)?);
                 }
                 return Ok(core);
             }

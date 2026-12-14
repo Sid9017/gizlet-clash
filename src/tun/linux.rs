@@ -1,6 +1,6 @@
-//! Linux TUN setup for the Gizlet service. No writes to the system resolver,
-//! main route table, firewall or sysctls. All iproute2 arguments are local constants.
-use super::{DEVICE, V6};
+//! Linux TUN setup for the Gizlet service. The main route table, existing
+//! interfaces, resolver configuration and firewall are never modified.
+use super::{stub::Stub, Dns, DEVICE, V6};
 use crate::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 
 const TABLE: &str = "20361";
-const PROTO: &str = "221";
+pub(super) const PROTO: &str = "221";
 // The R36S image may not resolve protocol names. iproute2 accepts the numeric IP protocol everywhere.
 const TCP: &str = "6";
 const PREF: u64 = 31000;
@@ -54,7 +54,7 @@ pub fn available() -> bool {
             .is_ok()
 }
 
-fn ip(args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn ip(args: &[&str]) -> Result<Vec<u8>> {
     let result = Command::new(ip_path()?)
         .env_clear()
         .args(args)
@@ -66,7 +66,7 @@ fn ip(args: &[&str]) -> Result<Vec<u8>> {
     }
     Ok(result.stdout)
 }
-fn rows(args: &[&str]) -> Result<Vec<Value>> {
+pub(super) fn rows(args: &[&str]) -> Result<Vec<Value>> {
     serde_json::from_slice(&ip(args)?).map_err(|_| Error::Network)
 }
 fn families(v6: bool) -> &'static [&'static str] {
@@ -132,23 +132,7 @@ impl Device {
         {
             return Err(Error::Network);
         }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open("/dev/net/tun")
-            .map_err(|_| Error::Unavailable)?;
-        // The ifreq union is initialized before the only ioctl. TUN_EXCL prevents
-        // ever attaching to somebody else's pre-existing persistent interface.
-        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-        for (dst, b) in req.ifr_name.iter_mut().zip(DEVICE.bytes()) {
-            *dst = b as libc::c_char;
-        }
-        req.ifr_ifru.ifru_flags =
-            (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
-        if unsafe { libc::ioctl(f.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
-            return Err(Error::Network);
-        }
+        let f = open_tun(DEVICE)?;
         ip(&["link", "set", "dev", DEVICE, "mtu", "1500", "up"])?;
         ip(&["-4", "address", "add", V4, "dev", DEVICE, "noprefixroute"])?;
         if ipv6 {
@@ -182,12 +166,52 @@ impl Device {
     }
 }
 
-fn policy(family: &str, uid: u32) -> Vec<String> {
+pub(super) fn open_tun(name: &str) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/net/tun")
+        .map_err(|_| Error::Unavailable)?;
+    // The ifreq union is initialized before the only ioctl. TUN_EXCL prevents
+    // ever attaching to somebody else's pre-existing persistent interface.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, b) in req.ifr_name.iter_mut().zip(name.bytes()) {
+        *dst = b as libc::c_char;
+    }
+    req.ifr_ifru.ifru_flags =
+        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
+    if unsafe { libc::ioctl(f.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
+        return Err(Error::Network);
+    }
+    Ok(f)
+}
+
+fn resolved_uid() -> Option<u32> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    let entry = passwd.lines().find(|l| l.starts_with("systemd-resolve:"))?;
+    entry.split(':').nth(2)?.parse().ok()
+}
+
+fn policy(family: &str, uid: u32, dns: Dns, resolver: Option<u32>) -> Vec<String> {
     let mut rules = vec![
         format!("uidrange {uid}-{uid} goto 32766"),
         format!("ipproto {TCP} sport 22 goto 32766"),
         format!("ipproto {TCP} dport 22 goto 32766"),
     ];
+    // Catch locally originated plain DNS before the LAN and connected-route
+    // exceptions. The engine and resolved must still reach their upstreams.
+    for proto in [TCP, "17"] {
+        let selector = format!("iif lo ipproto {proto} dport 53");
+        if dns == Dns::Off {
+            rules.push(format!("{selector} goto 32766"));
+        } else {
+            if let Some(r) = resolver {
+                rules.push(format!("{selector} uidrange {r}-{r} goto 32766"));
+            }
+            rules.push(format!("{selector} lookup {TABLE}"));
+        }
+    }
     for prefix in if family == "-4" { BYPASS4 } else { BYPASS6 } {
         rules.push(format!("to {prefix} goto 32766"));
     }
@@ -239,14 +263,17 @@ pub struct Routes {
     guard: Child,
     cleanup: Vec<String>,
     ipv6: bool,
+    dns: Dns,
+    stub: Option<Stub>,
 }
 impl Routes {
-    pub fn install(ipv6: bool) -> Result<Self> {
+    pub(crate) fn install(ipv6: bool, dns: Dns) -> Result<Self> {
         use std::io::Read;
         let uid = unsafe { libc::geteuid() };
+        let resolver = resolved_uid();
         let plans: Vec<_> = families(ipv6)
             .iter()
-            .map(|family| policy(family, uid))
+            .map(|family| policy(family, uid, dns, resolver))
             .collect();
         let cleanup: Vec<String> = plans
             .iter()
@@ -271,6 +298,8 @@ impl Routes {
         let mut routes = Self {
             guard: child,
             ipv6,
+            dns,
+            stub: None,
             cleanup,
         };
         let mut ready = [0; 6];
@@ -298,10 +327,16 @@ impl Routes {
         if !routes.healthy() {
             return Err(Error::Network);
         }
+        if let Dns::Stub(port) = dns {
+            routes.stub = Some(Stub::install(port)?);
+        }
         Ok(routes)
     }
     pub fn healthy(&mut self) -> bool {
-        if !iface_exists() || !matches!(self.guard.try_wait(), Ok(None)) {
+        if !iface_exists()
+            || !matches!(self.guard.try_wait(), Ok(None))
+            || self.stub.as_ref().is_some_and(|stub| !stub.healthy())
+        {
             return false;
         }
         let uid = unsafe { libc::geteuid() };
@@ -313,13 +348,28 @@ impl Routes {
             } else {
                 "2001:db8:dead::123"
             };
-            let dev = |args: &[&str]| -> Option<String> {
-                let mut query = vec![*family, "-j", "route", "get", dst];
+            let route = |addr: &str, args: &[&str]| -> Option<String> {
+                let mut query = vec![*family, "-j", "route", "get", addr];
                 query.extend_from_slice(args);
                 rows(&query).ok()?.first()?["dev"]
                     .as_str()
                     .map(str::to_owned)
             };
+            if self.dns != Dns::Off {
+                let lan = if *family == "-4" {
+                    "192.168.255.53"
+                } else {
+                    "fd00::53"
+                };
+                for proto in [TCP, "17"] {
+                    if route(lan, &["uid", other, "ipproto", proto, "dport", "53"]).as_deref()
+                        != Some(DEVICE)
+                    {
+                        return false;
+                    }
+                }
+            }
+            let dev = |args: &[&str]| route(dst, args);
             if dev(&["uid", other]).as_deref() != Some(DEVICE) {
                 return false;
             }
@@ -340,6 +390,7 @@ impl Routes {
 }
 impl Drop for Routes {
     fn drop(&mut self) {
+        self.stub.take();
         self.guard.stdin.take();
         // If the guard itself died first, the parent still owns the exact
         // selectors. Never flush an entire rule list or another owner's table.
