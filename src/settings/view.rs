@@ -12,34 +12,15 @@ const INK: Color = Color::rgb(0x160719);
 const DIM: Color = Color::rgb(0xa698b9);
 const WARN: Color = Color::rgb(0xff98c9);
 
-// The two polygons and eye apertures share the Store mark's 32-unit grid.
-fn cat(r: &Ray) {
-    let p = |(x, y): (f32, f32)| (21. + 1.55 * x, 14. + 1.55 * y);
-    let fan = |origin, points: &[(f32, f32)], color| {
-        for pair in points.windows(2) {
-            r.triangle(p(origin), p(pair[0]), p(pair[1]), color);
-        }
-    };
-    fan(
-        (2., 21.),
-        &[(2., 3.), (11., 9.), (17., 9.), (13., 28.), (12., 28.)],
-        VIOLET,
-    );
-    fan(
-        (30., 21.),
-        &[(30., 3.), (21., 9.), (19., 9.), (15., 28.), (20., 28.)],
-        PINK,
-    );
-    fan(
-        (6., 14.5),
-        &[(12.5, 17.), (12., 20.5), (6., 18.)],
-        Color::rgb(0),
-    );
-    fan(
-        (26., 14.5),
-        &[(19.5, 17.), (20., 20.5), (26., 18.)],
-        Color::rgb(0),
-    );
+// Match the two flat-ended slashes on the Store icon's 32-unit grid.
+fn logo(r: &Ray) {
+    let point = |x: f32, y: f32| (22. + 1.5 * x, 14. + 1.5 * y);
+    for (x, color) in [(3., VIOLET), (14., PINK)] {
+        let left = point(x, 28.);
+        let right = point(x + 15., 4.);
+        r.triangle(left, point(x + 8., 4.), right, color);
+        r.triangle(left, right, point(x + 7., 28.), color);
+    }
 }
 
 // Arc length, not angular progress: the two straights and semicircles advance
@@ -89,7 +70,7 @@ fn centered(r: &Ray, t: &str, x: f32, mid: f32, size: f32, c: Color) {
     r.text(t, x - r.measure(t, size, true) * 0.5, mid, size, true, c);
 }
 fn header(r: &Ray, u: &Ui, now: u64) {
-    cat(r);
+    logo(r);
     let cx = r.w - 100.;
     let enabled = u.can_power();
     let c = if enabled {

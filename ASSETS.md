@@ -4,7 +4,7 @@ Copyright (C) 2026 Sid9017 and contributors. The original service, settings prog
 
 ## Artwork and Gizlet integrations
 
-- The two-tone cat is original artwork from the R36S design. `store/icon.svg` is the source. Re-export the opaque square with `rsvg-convert -o store/icon.png store/icon.svg` and check it at 512 and 64 pixels.
+- The violet and pink double-slash logo is original artwork from the R36S design. `store/icon.svg` is the source. Re-export the opaque square with `rsvg-convert -o store/icon.png store/icon.svg` and check it at 512 and 64 pixels.
 - The settings program loads raylib and Gizlet Sans from Gizlet OS Runtime 1. These files stay on the system.
 - The input library is [gizlet/device-input v2.1.0](https://github.com/gizlet/device-input/tree/v2.1.0). `Cargo.lock` identifies the Rust dependencies. The package includes their license notices in `licenses/rust.txt`.
 - Build scripts, contributor instructions and CI adapt conventions and templates from [gizlet/skill](https://github.com/gizlet/skill/tree/80a952f653df8349f39c9d5e82708fe6daf32ca2) and [Overeaten](https://github.com/gizlet/overeaten). These integrations and device-input use the MIT license reproduced below.
